@@ -85,6 +85,20 @@ class SearchPlan(BaseModel):
     )
 
 
+class DigestEntry(BaseModel):
+    """Entrée individuelle du récapitulatif du soir."""
+
+    index: int = Field(description="Numéro (1-indexé) du mail correspondant dans la liste.")
+    theme: str = Field(description="Thème court avec emoji (ex: '📚 Infos école', '🎉 Campus').")
+    bullet: str = Field(description="Résumé très court (15-25 mots max) sans puce initiale.")
+
+
+class DigestSummary(BaseModel):
+    """Récapitulatif structuré et exhaustif du soir."""
+
+    entries: list[DigestEntry] = Field(default_factory=list)
+
+
 def _matches_rule(sender_email: str, patterns: tuple[str, ...]) -> bool:
     sender_lower = sender_email.lower()
     return any(pat in sender_lower for pat in patterns)
@@ -290,27 +304,54 @@ class MailClassifier:
         if not items:
             return "Aucun mail secondaire en attente aujourd'hui."
 
+        capped = items[:80]
         lines = [
             f"{idx}. Expéditeur: {item.sender} | Objet: {item.subject} | Résumé: {item.summary}"
-            for idx, item in enumerate(items, start=1)
+            for idx, item in enumerate(capped, start=1)
         ]
-        joined = "\n".join(lines[:80])
+        joined = "\n".join(lines)
         prompt = (
             "Tu es le secrétaire IA de l'utilisateur. Voici les mails secondaires / newsletters reçus aujourd'hui "
             "qui n'ont pas déclenché de notification en direct.\n"
-            "Rédige un mini récapitulatif clair et agréable en français pour le soir.\n"
-            "Consignes de mise en forme (lecture sur téléphone) :\n"
-            "- Regroupe par petits thèmes avec un emoji et un titre en gras (ex: 🎉 **Campus & Assos**, 📚 **Infos école**, 💼 **Stages / Carrière**).\n"
-            "- Pour chaque mail utile, fais 1 seule puce `- ` très courte (15-25 mots max) avec l'info essentielle et la date/heure.\n"
-            "- Saute une ligne entre chaque puce et entre chaque rubrique pour que ce soit très aéré.\n"
-            "- Fusionne ou ignore les pur spams sans intérêt (en indiquant juste combien ont été ignorés s'il y en a).\n"
-            "- N'utilise PAS de balises HTML : uniquement du texte simple avec `**gras**` et des puces `- `.\n\n"
-            f"Mails du jour ({len(items)} au total) :\n{joined}"
+            "Rédige une entrée de récapitulatif pour CHAQUE mail numéroté ci-dessous (sans en oublier un seul).\n"
+            "Consignes :\n"
+            "- Regroupe par petits thèmes avec un emoji (ex: 🎉 Campus & Assos, 📚 Infos école, 💼 Stages / Carrière, 💬 Forums Moodle).\n"
+            "- Pour chaque mail, donne un `bullet` très court (15-25 mots max) avec l'info essentielle et la date/heure.\n"
+            "- N'utilise PAS de balises HTML.\n\n"
+            f"Mails du jour ({len(capped)} au total) :\n{joined}"
         )
         try:
             response = self.generate_with_fallback(
-                prompt, {"temperature": 0.2}, prefer_fast=True
+                prompt,
+                {
+                    "response_mime_type": "application/json",
+                    "response_schema": DigestSummary,
+                    "temperature": 0.2,
+                },
+                prefer_fast=True,
             )
+            parsed: DigestSummary | None = getattr(response, "parsed", None)
+            if parsed and parsed.entries:
+                by_theme: dict[str, list[str]] = {}
+                seen_indices: set[int] = set()
+                for entry in parsed.entries:
+                    if 1 <= entry.index <= len(capped) and entry.index not in seen_indices:
+                        seen_indices.add(entry.index)
+                        theme = entry.theme.strip() or "📌 Autres"
+                        bullet = entry.bullet.strip().lstrip("-• ").strip()
+                        if bullet:
+                            by_theme.setdefault(theme, []).append(f"- {bullet}")
+                for idx, item in enumerate(capped, start=1):
+                    if idx not in seen_indices:
+                        by_theme.setdefault("📌 Autres", []).append(
+                            f"- {item.short_title} ({item.sender})"
+                        )
+                if by_theme:
+                    blocks = [
+                        f"**{theme}**\n" + "\n".join(bullets)
+                        for theme, bullets in by_theme.items()
+                    ]
+                    return "\n\n".join(blocks)
             text = (getattr(response, "text", None) or "").strip()
             if text:
                 return text
@@ -318,8 +359,8 @@ class MailClassifier:
             logger.exception("Erreur Gemini lors de la génération du récap : %s", exc)
 
         return "\n".join(
-            f"• **{item.short_title}** ({item.sender})"
-            for item in items[:30]
+            f"- {item.short_title} ({item.sender})"
+            for item in capped[:30]
         )
 
     def plan_email_search(self, question: str) -> SearchPlan:
